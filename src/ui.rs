@@ -278,6 +278,8 @@ pub fn refresh(s: &mut Cursive) {
         header.append_styled(format!("    UPGRADE NODE TO {to}"), ColorStyle::title_secondary());
     } else if snap.rpc_error.is_none() && crate::upgrade::end_of_support(&snap.deprecation, tip, None).is_some_and(|(_, warn)| warn) {
         header.append_styled("    NODE RELEASE NEAR END OF SUPPORT", ColorStyle::title_secondary());
+    } else if snap.rpc_error.is_none() && crate::upgrade::newer_release(snap.node_commit.as_deref(), &snap.info, &snap.chain).is_some() {
+        header.append_plain(format!("    {} AVAILABLE", crate::upgrade::LATEST_RELEASE));
     }
     if dirty {
         header.append_styled("    config: unsaved changes", ColorStyle::title_secondary());
@@ -800,7 +802,7 @@ fn submit_staking(s: &mut Cursive, action: Value) {
                 Ok(r) => info(
                     s,
                     "Staking action sent",
-                    format!("The node accepted the action. Watch Staked / My bonds update once it is mined.\n\n{}", render::short(&r.to_string(), 300)),
+                    format!("The node accepted the action. Watch Staked / My bonds update once it is mined.\n\n{}", render::staking_reply(&r)),
                 ),
                 Err(e) if e.contains("in progress") => info(
                     s,
