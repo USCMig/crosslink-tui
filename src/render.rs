@@ -119,6 +119,9 @@ pub fn basic(snap: &Snap) -> String {
     let mut o = String::new();
     line(&mut o, "Current Status", status_word(snap));
     line(&mut o, "Node Release", crate::upgrade::node_release(snap.node_commit.as_deref(), &snap.info, &snap.chain));
+    if let Some(note) = crate::upgrade::newer_release(snap.node_commit.as_deref(), &snap.info, &snap.chain) {
+        line(&mut o, "Newer Release", note);
+    }
     line(&mut o, "Connected Peers", connected_peers(snap));
     line(&mut o, "Disk Usage (GB)", snap.disk_bytes.map(|b| format!("{:.3}", b as f64 / 1e9)).unwrap_or("-".into()));
     o.push_str(RULE);
@@ -432,6 +435,25 @@ pub fn staking(snap: &Snap) -> String {
     o
 }
 
+/// The node's answer to a staking action. From v20 it is `{"txid", "kind", "bond_key"}`, the txid
+/// and key byte-reversed as `wallet_staking_positions` prints them; before, a string.
+pub fn staking_reply(r: &Value) -> String {
+    match r.get("txid").and_then(Value::as_str) {
+        Some(txid) => {
+            let mut o = String::new();
+            line(&mut o, "Transaction", txid);
+            if let Some(kind) = r.get("kind").and_then(Value::as_str) {
+                line(&mut o, "Action", kind);
+            }
+            if let Some(key) = r.get("bond_key").and_then(Value::as_str) {
+                line(&mut o, "Bond key", key);
+            }
+            o
+        }
+        None => short(&r.as_str().map_or_else(|| r.to_string(), String::from), 300),
+    }
+}
+
 pub struct BondRow {
     pub label: String,
     pub bond_key: String,
@@ -441,13 +463,22 @@ pub struct BondRow {
 /// The wallet's own bonds, active (grouped by finalizer) then withdrawable.
 pub fn bond_rows(snap: &Snap) -> Vec<BondRow> {
     let mut rows = Vec::new();
+    // From v20 the positions name each target's zfinv1 address (null where the chain has not
+    // revealed one); older nodes give only the key.
+    let addresses = snap.positions.get("finalizer_addresses");
+    let mine = snap.finalizer_address.as_deref();
+    let target = |key: &str| match addresses.and_then(|a| a.get(key)).and_then(Value::as_str) {
+        Some(addr) if Some(addr) == mine => format!("{} (me)", short(addr, 16)),
+        Some(addr) => short(addr, 16),
+        None => short(key, 12),
+    };
     let row = |b: &Value, finalizer: &str, withdrawable: bool| BondRow {
         label: format!(
             "{}  {:>16}  h{:<7} {}",
             short(s(b, "pk"), 12),
             zats(u(b, "latest_val")),
             opt(u(b, "create_height")),
-            if withdrawable { "withdrawable".to_string() } else { format!("-> {}", short(finalizer, 12)) },
+            if withdrawable { "withdrawable".to_string() } else { format!("-> {}", target(finalizer)) },
         ),
         bond_key: s(b, "pk").to_string(),
         withdrawable,
@@ -516,7 +547,7 @@ struct Seat {
 /// One voting-roster member as this node reports it (`get_tfl_roster_with_addresses`, or
 /// `get_tfl_roster_zats` before v18).
 struct Member {
-    /// Lowercase hex in the RPC's raw byte order.
+    /// Lowercase hex as the RPC prints it: raw byte order before v20, byte-reversed from v20.
     pk: String,
     addr: Option<String>,
     power: u64,
@@ -1055,13 +1086,15 @@ pub fn bft(snap: &Snap) -> String {
     if !lacks(snap, "get_tfl_quorum_status") && !q.is_empty() {
         o.push_str("\nQuorum (get_tfl_quorum_status)\n");
         let _ = writeln!(o, "  {:<14} {:>20} {:>7} {:<7} {:>6} {:<5} {:<5}", "Finalizer", "Power", "Share", "Online", "Seen", "Prev", "Prec");
+        // From v20 both RPCs print keys byte-reversed, so the recency status's address map applies.
+        let addresses = snap.recency.get("finalizer_addresses");
         for m in &q {
             let me = if m.get("is_me").and_then(Value::as_bool) == Some(true) { "*" } else { " " };
             let yn = |k: &str| if m.get(k).and_then(Value::as_bool) == Some(true) { "yes" } else { "no" };
             let _ = writeln!(
                 o,
                 " {me}{:<14} {:>20} {:>6.2}% {:<7} {:>6} {:<5} {:<5}",
-                short(s(m, "pub_key"), 10),
+                finalizer_name(addresses, s(m, "pub_key")),
                 zats(u(m, "voting_power")),
                 m.get("power_pct").and_then(Value::as_f64).unwrap_or(0.0),
                 yn("online"),
@@ -1126,13 +1159,19 @@ fn recency_quorum(o: &mut String, snap: &Snap, now: i64) {
         .into_iter()
         .flatten()
         .filter_map(|m| Some((m.get("pub_key")?.as_str()?.to_ascii_lowercase(), m.get("voting_power")?.as_u64()?)))
-        // The roster RPC prints keys in raw byte order; the recency status prints them reversed.
+        // Before v20 the roster RPC printed keys in raw byte order and the recency status reversed;
+        // from v20 both are reversed. Index both orders so either release matches.
         .flat_map(|(k, p)| [(reverse_hex(&k), p), (k, p)])
         .collect();
     let total: u64 = snap.roster.as_array().into_iter().flatten().filter_map(|m| m.get("voting_power")?.as_u64()).sum();
     let _ = writeln!(o, "  {:<14} {:>7} {:>6} {:>9} {:>9} {:>5}", "Finalizer", "Share", "Seen", "Prevotes", "Precommit", "Round");
     let (mut yes_pre, mut yes_com) = (0u64, 0u64);
+    // From v20 the recency status names each finalizer's zfinv1 address where the chain has one.
+    let addresses = snap.recency.get("finalizer_addresses");
+    let mine = snap.finalizer_address.as_deref();
     for f in &rows {
+        let is_me = addresses.and_then(|a| a.get(&f.pub_key)).and_then(Value::as_str).is_some_and(|a| Some(a) == mine);
+        let me = if is_me { "*" } else { " " };
         let p = power.get(&f.pub_key.to_ascii_lowercase()).copied();
         if f.prevotes.1 > 0 {
             yes_pre += p.unwrap_or(0);
@@ -1146,8 +1185,8 @@ fn recency_quorum(o: &mut String, snap: &Snap, now: i64) {
         };
         let _ = writeln!(
             o,
-            "  {:<14} {:>7} {:>6} {:>4}y/{:<3}n {:>4}y/{:<3}n {:>5}",
-            short(&f.pub_key, 10),
+            " {me}{:<14} {:>7} {:>6} {:>4}y/{:<3}n {:>4}y/{:<3}n {:>5}",
+            finalizer_name(addresses, &f.pub_key),
             share,
             f.last_direct_utc.map(|t| age(now - t)).unwrap_or("-".into()),
             f.prevotes.1,
@@ -1164,6 +1203,17 @@ fn recency_quorum(o: &mut String, snap: &Snap, now: i64) {
         line(o, "  Yes precommit power", format!("{:.1}%", yes_com as f64 * 100.0 / total as f64));
     }
     let _ = writeln!(o, "  Seen = last direct packet from that finalizer. Votes are counted as votes, not by power.");
+    if addresses.is_some() {
+        let _ = writeln!(o, "  Finalizers are shown by zfinv1 address where the chain has one; * marks this node.");
+    }
+}
+
+/// A finalizer by its `zfinv1` address where the node's address map (v20) has one, else its key.
+fn finalizer_name(addresses: Option<&Value>, key: &str) -> String {
+    match addresses.and_then(|a| a.get(key)).and_then(Value::as_str) {
+        Some(addr) => short(addr, 10),
+        None => short(key, 10),
+    }
 }
 
 /// The same bytes in the opposite order, as hex.
@@ -1233,6 +1283,9 @@ pub fn version(snap: &Snap, service: &str, config: &str, rpc: &str, argv: &[Stri
     let mut o = String::new();
     line(&mut o, "TUI version", env!("CARGO_PKG_VERSION"));
     line(&mut o, "Node release", crate::upgrade::node_release(snap.node_commit.as_deref(), &snap.info, &snap.chain));
+    if let Some(note) = crate::upgrade::newer_release(snap.node_commit.as_deref(), &snap.info, &snap.chain) {
+        line(&mut o, "Newer release", note);
+    }
     line(&mut o, "zebrad build", format!("{} (the Zebra version Crosslink is based on)", s(&snap.info, "build")));
     line(&mut o, "zebrad subversion", s(&snap.info, "subversion"));
     line(&mut o, "Protocol version", opt(u(&snap.info, "protocolversion")));
@@ -1447,6 +1500,32 @@ mod tests {
         let rows = roster_rows(&snap);
         let addrs: Vec<Option<&str>> = rows.iter().map(|r| r.address.as_deref()).collect();
         assert_eq!(addrs, [Some("zfinv1b"), Some("zfinv1a"), None]);
+    }
+
+    #[test]
+    fn bonds_name_their_target_by_address_from_v20() {
+        let mut snap = Snap::default();
+        snap.finalizer_address = Some("zfinv1mine".into());
+        let bond = |pk: &str| json!({"pk": pk, "latest_val": 100, "create_height": 7});
+        snap.positions = json!({
+            "active": {"k1": [bond("b1")], "k2": [bond("b2")], "k3": [bond("b3")]},
+            "finalizer_addresses": {"k1": "zfinv1mine", "k2": "zfinv1other", "k3": null},
+            "withdrawable": [],
+        });
+        let labels: Vec<String> = bond_rows(&snap).into_iter().map(|r| r.label).collect();
+        assert!(labels[0].ends_with("-> zfinv1mine (me)"), "{}", labels[0]);
+        assert!(labels[1].ends_with("-> zfinv1other"), "{}", labels[1]);
+        assert!(labels[2].ends_with("-> k3"), "{}", labels[2]);
+        // A v19 node has no address map: the key is shown.
+        snap.positions.as_object_mut().unwrap().remove("finalizer_addresses");
+        assert!(bond_rows(&snap)[0].label.ends_with("-> k1"));
+    }
+
+    #[test]
+    fn staking_reply_reads_both_forms() {
+        let v20 = staking_reply(&json!({"txid": "ab12", "kind": "CreateNewDelegationBond", "bond_key": "cd34"}));
+        assert!(v20.contains("ab12") && v20.contains("CreateNewDelegationBond") && v20.contains("cd34"), "{v20}");
+        assert_eq!(staking_reply(&json!("txid ab12")), "txid ab12");
     }
 
     #[test]
