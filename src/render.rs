@@ -211,9 +211,16 @@ fn net_agreement(n: &crate::node::NetView) -> (usize, usize, usize) {
     c
 }
 
+/// True when `getpeerinfo` lists the node's v18-network peers, as v21 does (each entry has a
+/// `connection_state`). Before v21 it listed only the legacy Zcash network, off by default from v18.
+fn peerinfo_is_network(snap: &Snap) -> bool {
+    snap.peers.as_array().is_some_and(|l| l.iter().any(|p| p.get("connection_state").is_some()))
+}
+
 fn connected_peers(snap: &Snap) -> String {
     match &snap.net {
         Some(n) => format!("{} ({} at your finalized height)", n.peers.len(), net_agreement(n).0),
+        None if peerinfo_is_network(snap) => opt(u(&snap.info, "connections")),
         None if node_is_v18(snap) => "- (not in the node log for the last minute; see Peers)".into(),
         None => opt(u(&snap.info, "connections")),
     }
@@ -243,8 +250,8 @@ pub fn peers(snap: &Snap) -> String {
         o.push('\n');
         o.push_str(RULE);
         o.push('\n');
-    } else if v18 {
-        o.push_str("Network peers: none read. v18 has no RPC for its peers, so the TUI reads the status line the\n");
+    } else if v18 && !peerinfo_is_network(snap) {
+        o.push_str("Network peers: none read. Before v21 the node has no RPC for its peers, so the TUI reads the status line the\n");
         o.push_str("node logs every few seconds, and found none in the last minute (node stopped, or no readable\n");
         o.push_str("log: pass --log-file when the node does not run under systemd).\n\n");
         o.push_str(RULE);
@@ -252,7 +259,14 @@ pub fn peers(snap: &Snap) -> String {
     }
     let list = snap.peers.as_array().cloned().unwrap_or_default();
     let now = chrono::Utc::now().timestamp();
-    if v18 {
+    if peerinfo_is_network(snap) {
+        // v21: the v18-network peers, with address and state; the other fields keep defaults.
+        let _ = writeln!(o, "Connected peers from getpeerinfo ({})\n", list.len());
+        let _ = writeln!(o, "{:<40} {}", "Address", "State");
+        for p in &list {
+            let _ = writeln!(o, "{:<40} {}", short(s(p, "addr"), 40), s(p, "connection_state"));
+        }
+    } else if v18 {
         let _ = writeln!(o, "Legacy Zcash peers ({})\n", list.len());
         if list.is_empty() {
             o.push_str("None: v18 turns the legacy Zcash network off by default.\n");
@@ -260,10 +274,10 @@ pub fn peers(snap: &Snap) -> String {
     } else {
         let _ = writeln!(o, "PoW peers ({})\n", list.len());
     }
-    if !list.is_empty() || !v18 {
+    if !peerinfo_is_network(snap) && (!list.is_empty() || !v18) {
         let _ = writeln!(o, "{:<24} {:<4} {:<15} {:>9} {:>9}", "Address", "Dir", "Agent", "Last recv", "Ping ms");
     }
-    for p in &list {
+    for p in list.iter().filter(|_| !peerinfo_is_network(snap)) {
         let dir = if p.get("inbound").and_then(Value::as_bool).unwrap_or(false) { "in" } else { "out" };
         let last = i(p, "lastrecv").map(|t| age(now - t)).unwrap_or("-".into());
         let ping = p.get("pingtime").and_then(Value::as_f64).map(|x| format!("{:.0}", x * 1000.0)).unwrap_or("-".into());
@@ -1353,7 +1367,7 @@ pub fn logs(snap: &Snap, filter: usize, hide_noise: bool) -> String {
         match filter {
             1 => l.contains(" WARN ") || l.contains(" ERROR ") || lower.contains("panic") || lower.contains("error"),
             2 => ["miner", "solver", "mined", "block template", "equihash"].iter().any(|k| lower.contains(k)),
-            3 => ["stak", "bond", "bft", "tenderlink", "finaliz", "roster"].iter().any(|k| lower.contains(k)),
+            3 => ["stak", "bond", "bft", "tfc", "tenderlink", "finaliz", "roster"].iter().any(|k| lower.contains(k)),
             4 => ["wallet", "tx build", "note", "shield"].iter().any(|k| lower.contains(k)),
             _ => true,
         }
@@ -1586,5 +1600,25 @@ mod tests {
         let text = top_stakers(&snap).source().to_string();
         assert!(text.contains("Index updating"), "{text}");
         assert!(!text.contains("No bonds"), "{text}");
+    }
+
+    #[test]
+    fn v21_peerinfo_lists_network_peers() {
+        let mut snap = Snap::default();
+        snap.info = json!({"protocolversion": 170168, "connections": 2});
+        snap.peers = json!([
+            {"addr": "[::ffff:192.0.2.1]:12001", "inbound": false, "subver": "", "connection_state": "connected"},
+            {"addr": "[::ffff:192.0.2.2]:18003", "inbound": false, "subver": "", "connection_state": "connected"}
+        ]);
+        let text = peers(&snap);
+        assert!(text.contains("Connected peers from getpeerinfo (2)"), "{text}");
+        assert!(text.contains("192.0.2.2]:18003") && text.contains("connected"), "{text}");
+        assert!(!text.contains("Legacy Zcash") && !text.contains("none read"), "{text}");
+        assert_eq!(connected_peers(&snap), "2");
+
+        // Before v21 the same RPC lists only legacy Zcash peers.
+        snap.peers = json!([]);
+        let text = peers(&snap);
+        assert!(text.contains("Legacy Zcash peers (0)"), "{text}");
     }
 }
