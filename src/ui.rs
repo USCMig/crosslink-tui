@@ -893,7 +893,7 @@ fn submit_merge(s: &mut Cursive) {
 
 fn bft_panel() -> impl View {
     LinearLayout::vertical()
-        .child(heading("BFT block browser (get_tfl_bft_block)"))
+        .child(heading("BFT block (TFC) browser (get_tfl_bft_block)"))
         .child(TextView::new("Loading...").with_name("bft_block_text"))
         .child(
             LinearLayout::horizontal()
