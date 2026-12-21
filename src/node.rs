@@ -148,7 +148,13 @@ pub fn log_lines(src: &LogSource, lines: usize) -> Vec<String> {
 /// Newest log line containing `needle`. zebrad prints some facts, like its finalizer address,
 /// only at startup.
 pub fn last_line_with(src: &LogSource, needle: &str) -> Option<String> {
-    let pick = |lines: Vec<String>| lines.into_iter().rev().find(|l| l.contains(needle));
+    last_line_with_any(src, &[needle])
+}
+
+/// The newest line holding any of `needles`. Used where zebrad changed a line's wording between
+/// releases (v22 logs logfmt events), so a journal that spans both still yields the current one.
+pub fn last_line_with_any(src: &LogSource, needles: &[&str]) -> Option<String> {
+    let pick = |lines: Vec<String>| lines.into_iter().rev().find(|l| needles.iter().any(|n| l.contains(n)));
     match src {
         LogSource::File(p) => pick(file_tail(p, 64 << 20)),
         #[cfg(target_os = "linux")]
@@ -162,7 +168,8 @@ pub fn last_line_with(src: &LogSource, needle: &str) -> Option<String> {
                     .unwrap_or_default()
             };
             // journalctl may be built without pattern support; then scan recent lines instead.
-            pick(run(&["-g", needle, "-n", "1"])).or_else(|| pick(run(&["-n", "50000"])))
+            let pattern = needles.iter().map(|n| regex_escape(n)).collect::<Vec<_>>().join("|");
+            pick(run(&["-g", &pattern, "-n", "1"])).or_else(|| pick(run(&["-n", "50000"])))
         }
         _ => None,
     }
@@ -219,13 +226,14 @@ pub fn startup_facts(src: &LogSource, started: Option<&str>) -> StartupFacts {
     #[cfg(not(target_os = "linux"))]
     let _ = started;
     if facts.finalizer_address.is_none() {
-        facts.finalizer_address = last_line_with(src, "finalizer address: ").and_then(|l| parse_finalizer(&l));
+        facts.finalizer_address =
+            last_line_with_any(src, &["finalizer address: ", FINALIZER_EVENT]).and_then(|l| parse_finalizer(&l));
     }
     if facts.solvers.is_none() {
         facts.solvers = last_line_with(src, "solver_count=").and_then(|l| parse_solvers(&l));
     }
     if facts.git_commit.is_none() {
-        facts.git_commit = last_line_with(src, "git commit: ").and_then(|l| parse_commit(&l));
+        facts.git_commit = last_line_with_any(src, &["git commit: ", STARTED_EVENT]).and_then(|l| parse_commit(&l));
     }
     facts
 }
@@ -292,9 +300,38 @@ fn parse_net_view(l: &str) -> Option<NetView> {
     Some(NetView { tip: field("tip height: "), finalized: field("finalized height: "), peers })
 }
 
+/// v22 logs logfmt events: `event=finalizer.address ... address=zfinv1...` and
+/// `event=node.started ... commit=0293681`. Earlier releases log `finalizer address: zfinv1...` and
+/// `git commit: 68a076c`.
+const FINALIZER_EVENT: &str = "event=finalizer.address";
+const STARTED_EVENT: &str = "event=node.started";
+
+/// Escapes `needle` for journalctl's PCRE `--grep`.
+fn regex_escape(needle: &str) -> String {
+    needle.chars().fold(String::new(), |mut s, c| {
+        if "\\.^$|?*+()[]{}".contains(c) {
+            s.push('\\');
+        }
+        s.push(c);
+        s
+    })
+}
+
+/// The value of logfmt field `key` (unquoted values only, which is how zebrad writes these).
+fn logfmt_value<'a>(l: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!(" {key}=");
+    let i = l.find(&pat)? + pat.len();
+    l[i..].split_whitespace().next()
+}
+
 fn parse_finalizer(l: &str) -> Option<String> {
-    let i = l.find("finalizer address: ")?;
-    let addr: String = l[i + 19..]
+    let rest = if l.contains(FINALIZER_EVENT) {
+        logfmt_value(l, "address")?
+    } else {
+        let i = l.find("finalizer address: ")?;
+        &l[i + 19..]
+    };
+    let addr: String = rest
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .collect();
@@ -303,8 +340,13 @@ fn parse_finalizer(l: &str) -> Option<String> {
 
 /// The git commit zebrad was built from, from the `git commit: 68a076c` line it logs at startup.
 fn parse_commit(l: &str) -> Option<String> {
-    let i = l.find("git commit: ")?;
-    let hex: String = l[i + 12..].chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+    let rest = if l.contains(STARTED_EVENT) {
+        logfmt_value(l, "commit")?
+    } else {
+        let i = l.find("git commit: ")?;
+        &l[i + 12..]
+    };
+    let hex: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
     (hex.len() >= 7).then_some(hex.to_ascii_lowercase())
 }
 
@@ -376,5 +418,23 @@ mod tests {
         assert_eq!(f.finalizer_address.as_deref(), Some("zfinv1Abc_d-9"));
         assert_eq!(f.solvers.as_deref(), Some("6"));
         assert!(f.complete());
+    }
+
+    #[test]
+    fn reads_startup_facts_from_v22_logfmt_lines() {
+        let mut f = StartupFacts::default();
+        for l in [
+            r#"ts=2026-12-20T23:28:21.135Z level=INFO event=node.started target=zebrad::application message="Starting zebrad" version=6.2.3 network=UnknownTestnet commit=0293681 state_version=32.1.0"#,
+            r#"ts=2026-12-20T23:28:21.869Z level=INFO event=tracing.message target=zebrad::components::miner message="launching mining tasks with parallel solvers" solver_count=1 low_priority=true skip_pow=false"#,
+            "ts=2026-12-20T23:28:21.869Z level=INFO event=finalizer.address target=zebrad::commands::start address=zfinv1Abc_d-9",
+        ] {
+            f.take(l);
+        }
+        assert_eq!(f.git_commit.as_deref(), Some("0293681"));
+        assert_eq!(f.finalizer_address.as_deref(), Some("zfinv1Abc_d-9"));
+        assert_eq!(f.solvers.as_deref(), Some("1"));
+        // a message that merely mentions a commit or an address is not the startup event
+        assert_eq!(parse_commit(r#"ts=x level=INFO event=other message="m" commit=abcdef1"#), None);
+        assert_eq!(regex_escape("event=finalizer.address"), "event=finalizer\\.address");
     }
 }

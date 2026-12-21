@@ -241,10 +241,10 @@ fn log_lines_since(src: &LogSource, secs: i64) -> Result<Vec<String>, String> {
     }
 }
 
-/// zebrad's own RFC 3339 timestamp at the start of its log line.
+/// zebrad's own RFC 3339 timestamp at the start of its log line (`ts=` from v22's logfmt).
 fn line_time(line: &str) -> Option<i64> {
     line.split_whitespace()
-        .find_map(|tok| DateTime::parse_from_rfc3339(tok).ok())
+        .find_map(|tok| DateTime::parse_from_rfc3339(tok.strip_prefix("ts=").unwrap_or(tok)).ok())
         .map(|t| t.timestamp())
 }
 
@@ -261,9 +261,14 @@ fn height_field(line: &str) -> Option<u64> {
     v.trim_end_matches(')').parse().ok()
 }
 
-/// `hash=block::Hash("0000...")`
+/// `hash=block::Hash("0000...")`, or from v22 the logfmt-quoted `hash="block::Hash(\"0000...\")"`.
 fn hash_field(line: &str) -> Option<String> {
-    let rest = &line[line.find("hash=block::Hash(\"")? + 18..];
+    const PLAIN: &str = "hash=block::Hash(\"";
+    const LOGFMT: &str = "hash=\"block::Hash(\\\"";
+    let rest = match line.find(PLAIN) {
+        Some(i) => &line[i + PLAIN.len()..],
+        None => &line[line.find(LOGFMT)? + LOGFMT.len()..],
+    };
     Some(rest.chars().take_while(|c| c.is_ascii_hexdigit()).collect())
 }
 
@@ -306,6 +311,21 @@ mod tests {
         assert_eq!(s.discarded_1h, 1);
         assert_eq!(s.discarded_reasons, vec![("DuplicateIdxs".to_string(), 1)]);
         assert_eq!(s.orphans, vec![(34865, "000049317f83d701149a945a744f38a4d9d3a5b736e781a7c3d81912653ef048".to_string())]);
+    }
+
+    const ACCEPTED_V22: &str = r#"ts=2026-10-09T20:00:00.000Z level=INFO event=tracing.message target=zebrad::components::miner message="successfully mined a new block" height=Height(34865) hash="block::Hash(\"000049317f83d701149a945a744f38a4d9d3a5b736e781a7c3d81912653ef048\")" solver_id=14 success=Accepted"#;
+    const INVALID_V22: &str = r#"ts=2026-10-09T20:12:20.022Z level=INFO event=tracing.message target=zebra_chain::work::equihash message="found invalid solution for header" error=Error(Error(DuplicateIdxs))"#;
+
+    #[test]
+    fn parses_v22_logfmt_fields() {
+        assert_eq!(line_time(ACCEPTED_V22), Some(1791576000));
+        assert_eq!(field(ACCEPTED_V22, "success=").as_deref(), Some("Accepted"));
+        assert_eq!(height_field(ACCEPTED_V22), Some(34865));
+        assert_eq!(hash_field(ACCEPTED_V22).as_deref(), Some("000049317f83d701149a945a744f38a4d9d3a5b736e781a7c3d81912653ef048"));
+        assert_eq!(invalid_reason(INVALID_V22), "DuplicateIdxs");
+        let t = Tracker::new(Rpc::new("http://127.0.0.1:9", None), LogSource::None, None);
+        let s = t.log_stats(&[ACCEPTED_V22.to_string(), INVALID_V22.to_string()], 1791576000 + 60);
+        assert_eq!((s.accepted_1h, s.discarded_1h), (1, 1));
     }
 
     #[test]
