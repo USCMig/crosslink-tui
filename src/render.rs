@@ -1341,15 +1341,72 @@ pub fn version(snap: &Snap, service: &str, config: &str, rpc: &str, argv: &[Stri
 }
 
 /// "2026-10-06T13:36:20+00:00 host zebrad[123]: 2026-10-06T13:36:20.338Z  INFO x: msg"
-/// becomes "13:36:20  INFO x: msg".
+/// becomes "13:36:20  INFO x: msg". From v22 zebrad writes logfmt:
+/// "... zebrad[123]: ts=2026-12-20T23:28:21.869Z level=INFO event=e target=t message=\"m\" k=v"
+/// becomes "23:28:21  INFO e: m k=v" (`target`, and `event=tracing.message`, which only says the
+/// line has a plain message, are dropped).
 fn compact_log_line(l: &str) -> String {
     let Some((head, msg)) = l.split_once("]: ") else { return l.to_string() };
     let time = head.get(11..19).unwrap_or("");
+    if let Some(rest) = msg.strip_prefix("ts=") {
+        return format!("{time} {}", compact_logfmt(rest.split_once(' ').map_or("", |(_, r)| r)));
+    }
     let msg = match msg.split_once("Z  ") {
         Some((ts, rest)) if ts.len() <= 30 && ts.starts_with("20") => rest,
         _ => msg,
     };
     format!("{time} {msg}")
+}
+
+/// The fields of a logfmt line after `ts=`, as "LEVEL event: message other=fields".
+fn compact_logfmt(fields: &str) -> String {
+    let mut level = "";
+    let mut event = "";
+    let mut message = String::new();
+    let mut rest: Vec<&str> = Vec::new();
+    let mut s = fields;
+    while !s.is_empty() {
+        s = s.trim_start();
+        let key_end = s.find('=').unwrap_or(s.len());
+        let key = &s[..key_end];
+        let after = s.get(key_end + 1..).unwrap_or("");
+        // a quoted value runs to the next unescaped quote
+        let value_len = if after.starts_with('"') {
+            let b = after.as_bytes();
+            let mut i = 1;
+            while i < b.len() && b[i] != b'"' {
+                i += if b[i] == b'\\' { 2 } else { 1 };
+            }
+            (i + 1).min(after.len())
+        } else {
+            after.find(' ').unwrap_or(after.len())
+        };
+        let value = &after[..value_len];
+        let pair_len = (key_end + 1 + value_len).min(s.len());
+        match key {
+            "level" => level = value,
+            "event" => event = value,
+            "target" => {}
+            "message" => message = value.trim_matches('"').replace("\\\"", "\"").replace("\\\\", "\\"),
+            _ => rest.push(&s[..pair_len]),
+        }
+        s = &s[pair_len..];
+    }
+    let mut o = format!("{level:>5}");
+    if !event.is_empty() && event != "tracing.message" {
+        o.push(' ');
+        o.push_str(event);
+        o.push(':');
+    }
+    if !message.is_empty() {
+        o.push(' ');
+        o.push_str(&message);
+    }
+    for f in rest {
+        o.push(' ');
+        o.push_str(f);
+    }
+    o
 }
 
 pub const LOG_FILTERS: [&str; 5] = ["All", "Warnings & errors", "Mining", "Staking & BFT", "Wallet"];
@@ -1358,14 +1415,35 @@ pub fn logs(snap: &Snap, filter: usize, hide_noise: bool) -> String {
     let keep = |l: &str| -> bool {
         let lower = l.to_ascii_lowercase();
         if hide_noise
-            && ["new_network: tip height", "block was already queued", "congestion event packet dropped", "don't need to re-request"]
+            && [
+                "new_network: tip height",
+                "block was already queued",
+                "congestion event packet dropped",
+                "don't need to re-request",
+                // v22's transport (shielded_transport_pigeon 6.1) prints its pacing to stdout,
+                // a few lines a second
+                "queue clamp o",
+                "congestion event undone",
+                "congestion early ack hole",
+                "drain probe ",
+                // v22 logs this for every roster member on every fetch: the roster carries no
+                // per-bond amounts for the wallet to check, so it always computes 0
+                "wallet.voting_power_mismatch",
+            ]
                 .iter()
                 .any(|k| lower.contains(k))
         {
             return false;
         }
         match filter {
-            1 => l.contains(" WARN ") || l.contains(" ERROR ") || lower.contains("panic") || lower.contains("error"),
+            1 => {
+                l.contains(" WARN ")
+                    || l.contains(" ERROR ")
+                    || l.contains("level=WARN")
+                    || l.contains("level=ERROR")
+                    || lower.contains("panic")
+                    || lower.contains("error")
+            }
             2 => ["miner", "solver", "mined", "block template", "equihash"].iter().any(|k| lower.contains(k)),
             3 => ["stak", "bond", "bft", "tfc", "tenderlink", "finaliz", "roster"].iter().any(|k| lower.contains(k)),
             4 => ["wallet", "tx build", "note", "shield"].iter().any(|k| lower.contains(k)),
@@ -1389,6 +1467,35 @@ pub fn logs(snap: &Snap, filter: usize, hide_noise: bool) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn compacts_v22_logfmt_lines() {
+        let l = r#"2026-12-20T23:28:21+00:00 host zebrad[1]: ts=2026-12-20T23:28:21.869Z level=WARN event=tracing.message target=zebra_chain::work::equihash::gpu message="could not start the GPU solver, mining on the CPU only" path="\"/x/solver\"" error=NotFound"#;
+        assert_eq!(compact_log_line(l), r#"23:28:21  WARN could not start the GPU solver, mining on the CPU only path="\"/x/solver\"" error=NotFound"#);
+        let l = "2026-12-20T23:30:21+00:00 host zebrad[1]: ts=2026-12-20T23:30:21.870Z level=INFO event=sync.progress target=zebra_state::new_network height=280320 bft_height=197883";
+        assert_eq!(compact_log_line(l), "23:30:21  INFO sync.progress: height=280320 bft_height=197883");
+        // the pre-v22 format is unchanged
+        let l = "2026-10-06T13:36:20+00:00 host zebrad[123]: 2026-10-06T13:36:20.338Z  INFO x: msg";
+        assert_eq!(compact_log_line(l), "13:36:20 INFO x: msg");
+    }
+
+    #[test]
+    fn v22_warnings_filter_and_noise() {
+        let mut snap = Snap::default();
+        snap.logs = vec![
+            "h zebrad[1]: ts=2026-12-20T23:28:21.869Z level=WARN event=rpc.auth_disabled message=\"m\"".into(),
+            "h zebrad[1]: ts=2026-12-20T23:28:28.103Z level=WARN event=wallet.voting_power_mismatch target=wallet reported=5 computed=0".into(),
+            "h zebrad[1]: ts=2026-12-20T23:30:21.870Z level=INFO event=sync.progress height=1".into(),
+            "h zebrad[1]: queue clamp ON  standing rtt 171.5 ms  bound 142.8 ms  rate 100 pps".into(),
+            "h zebrad[1]: congestion event UNDONE 61475 ...  every packet judged lost was acknowledged".into(),
+            "h zebrad[1]: drain probe Solo  cap 4 pkts  drain 305 ms  verdict EMPTY".into(),
+        ];
+        assert_eq!(logs(&snap, 0, true).lines().count(), 2, "{}", logs(&snap, 0, true));
+        assert_eq!(logs(&snap, 0, false).lines().count(), 6);
+        let text = logs(&snap, 1, true);
+        assert!(text.contains("rpc.auth_disabled") && !text.contains("voting_power") && !text.contains("sync.progress"), "{text}");
+        assert!(logs(&snap, 1, false).contains("voting_power"));
+    }
 
     #[test]
     fn top_stakers_marks_you_without_printing_addresses() {

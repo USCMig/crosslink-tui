@@ -15,6 +15,10 @@
 //! v20 nodes: upgrading from v20 is a binary swap. From v21 `getpeerinfo` lists the peers the node
 //! is connected to on the v18 network, and BFT blocks are called trailing finality certificates
 //! (TFCs) in its logs.
+//! v22 ships FeaturenetUpgrade5 (protocol 170,169) without scheduling it, and still talks to v21
+//! nodes. It moves the state database from format 31 to 32 in place on its first start (v21
+//! cannot open it afterwards) and keeps the record of what the finalizer key signed in
+//! `tenderlink.wal` beside `secret.seed`. Its logs are logfmt (`ts=... level=INFO event=...`).
 //! A node that does not know an upgrade is cut off by its peers once the chain reaches it.
 
 use serde_json::Value;
@@ -39,7 +43,7 @@ pub const FORKS: &[Fork] = &[
 const UPGRADE2: &Fork = &FORKS[1];
 
 /// The newest node release. It can be newer than the release of the newest fork.
-pub const LATEST_RELEASE: &str = "v21";
+pub const LATEST_RELEASE: &str = "v22";
 
 /// Blocks before its end of support at which zebrad starts warning, about a week of 75 s blocks.
 const EOS_WARN_BLOCKS: u64 = 7 * 1_152;
@@ -95,6 +99,7 @@ pub fn strict_quorum(chain: &Value, finalized: Option<u64>) -> bool {
 /// Commits of the upstream release tags (`ShieldedLabs/crosslink_monolith`). Where two tags share a
 /// commit, the final release is listed first so it wins.
 const RELEASES: &[(&str, &str)] = &[
+    ("v22", "029368143069ee334c022c8a4d991368ee508ad5"),
     ("v21", "ced7cd076dcb638ed9360de763ed57cfcf8c5f4a"),
     ("v20", "f6e3d28c954b42a89932fb3e35623e341ef01631"),
     ("v19", "93f44c75cec78f70a2d40d866726988e06d64ad4"),
@@ -175,8 +180,11 @@ pub fn newer_release(commit: Option<&str>, info: &Value, chain: &Value) -> Optio
             "{LATEST_RELEASE} is out. From v20 the node keeps secret.seed outside the chain cache: stop the node, back \
              up its data directory and secret.seed, run `zebrad migrate-seed` once, then start it (see the README)"
         )
-    } else if tag == "v20" {
-        format!("{LATEST_RELEASE} is out: no migration, stop the node, swap the binary and start it (see the README)")
+    } else if tag == "v20" || tag == "v21" {
+        format!(
+            "{LATEST_RELEASE} is out: no migration. Stop the node, back up its data directory and secret.seed, swap \
+             the binary and start it; the first start upgrades the database in place (see the README)"
+        )
     } else {
         format!("{LATEST_RELEASE} is out; this node runs {tag}")
     })
@@ -313,6 +321,7 @@ mod tests {
         assert_eq!(node_release_short(Some("f6e3d28c"), &v19.0, &v19.1).as_deref(), Some("v20"));
         assert_eq!(node_release(Some("ced7cd0"), &v19.0, &v19.1), "v21 (commit ced7cd0)");
         assert_eq!(node_release_short(Some("ced7cd07"), &v19.0, &v19.1).as_deref(), Some("v21"));
+        assert_eq!(node_release(Some("0293681"), &v19.0, &v19.1), "v22 (commit 0293681)");
     }
 
     #[test]
@@ -323,7 +332,7 @@ mod tests {
         assert!(warn && line.contains("predates v17") && line.contains("165000"), "{line}");
         let (line, warn) = status_line(&v16, &v16_chain, 166_000, None);
         assert!(warn && line.contains("network forked at 165000"), "{line}");
-        assert_eq!(needed_release(&v16, &v16_chain), Some("v21"));
+        assert_eq!(needed_release(&v16, &v16_chain), Some("v22"));
 
         let v17 = json!({"protocolversion": 170166});
         let v17_chain = chain(&[("FeaturenetUpgrade1", 55_296, "active"), ("FeaturenetUpgrade2", 165_000, "pending")]);
@@ -331,7 +340,7 @@ mod tests {
         assert!(!warn && line.starts_with("FeaturenetUpgrade2 at 165000 in 34000 blocks"), "{line}");
         let (line, warn) = status_line(&v17, &v17_chain, 169_000, None);
         assert!(warn && line.contains("predates v18") && line.contains("189000 (20000 blocks"), "{line}");
-        assert_eq!(needed_release(&v17, &v17_chain), Some("v21"));
+        assert_eq!(needed_release(&v17, &v17_chain), Some("v22"));
 
         let v18 = json!({"protocolversion": 170167});
         let v18_chain = chain(&[
@@ -343,7 +352,7 @@ mod tests {
         assert!(!warn && line.starts_with("FeaturenetUpgrade3 at 189000 in 20000 blocks"), "{line}");
         let (line, warn) = status_line(&v18, &v18_chain, 190_000, None);
         assert!(warn && line.contains("predates v19") && line.contains("213000 (23000 blocks"), "{line}");
-        assert_eq!(needed_release(&v18, &v18_chain), Some("v21"));
+        assert_eq!(needed_release(&v18, &v18_chain), Some("v22"));
 
         let v19 = json!({"protocolversion": 170168});
         let v19_chain = chain(&[
@@ -359,13 +368,15 @@ mod tests {
         assert_eq!(needed_release(&v19, &v19_chain), None);
         assert!(node_is_v19(&v19, &v19_chain) && !node_is_v19(&v18, &v18_chain));
 
-        // v20 and v21 have no fork of their own: an older node is told about v21, but not told
-        // to upgrade. A v19 node still needs v20's seed migration; a v20 node only swaps binaries.
+        // v20 to v22 schedule no fork of their own: an older node is told about v22, but not told
+        // to upgrade. A v19 node still needs v20's seed migration; v20 and v21 only swap binaries.
         let note = newer_release(Some("93f44c7"), &v19, &v19_chain).unwrap();
-        assert!(note.starts_with("v21 is out") && note.contains("migrate-seed"), "{note}");
-        let note = newer_release(Some("f6e3d28"), &v19, &v19_chain).unwrap();
-        assert!(note.starts_with("v21 is out") && note.contains("no migration") && !note.contains("migrate-seed"), "{note}");
-        assert_eq!(newer_release(Some("ced7cd0"), &v19, &v19_chain), None);
+        assert!(note.starts_with("v22 is out") && note.contains("migrate-seed"), "{note}");
+        for v in ["f6e3d28", "ced7cd0"] {
+            let note = newer_release(Some(v), &v19, &v19_chain).unwrap();
+            assert!(note.starts_with("v22 is out") && note.contains("no migration") && !note.contains("migrate-seed"), "{note}");
+        }
+        assert_eq!(newer_release(Some("0293681"), &v19, &v19_chain), None);
         assert_eq!(newer_release(Some("1234567"), &v19, &v19_chain), None);
         assert_eq!(newer_release(None, &v19, &v19_chain), None);
         // A node a fork has left behind gets the upgrade warning instead.
