@@ -135,6 +135,9 @@ pub fn basic(snap: &Snap) -> String {
     let tip = u(&snap.chain, "blocks").unwrap_or(0);
     let (up, warn) = crate::upgrade::status_line(&snap.info, &snap.chain, tip, snap.avg_block_secs);
     let _ = writeln!(o, "{}{:<W2$}{}", if warn { "!" } else { "" }, "Network Upgrade:", up.trim_start_matches("! "), W2 = if warn { W - 1 } else { W });
+    if let Some((rule, warn)) = crate::upgrade::slash_rule_line(snap.slash_rule, tip, snap.avg_block_secs) {
+        let _ = writeln!(o, "{}{:<W2$}{}", if warn { "!" } else { "" }, "Slash Rule:", rule.trim_start_matches("! "), W2 = if warn { W - 1 } else { W });
+    }
     if let Some((eos, warn)) = crate::upgrade::end_of_support(&snap.deprecation, tip, snap.avg_block_secs) {
         let _ = writeln!(o, "{}{:<W2$}{}", if warn { "!" } else { "" }, "Node Stops At:", eos.trim_start_matches("! "), W2 = if warn { W - 1 } else { W });
     }
@@ -1306,6 +1309,9 @@ pub fn version(snap: &Snap, service: &str, config: &str, rpc: &str, argv: &[Stri
     let tip = u(&snap.chain, "blocks").unwrap_or(0);
     let (up, _) = crate::upgrade::status_line(&snap.info, &snap.chain, tip, snap.avg_block_secs);
     line(&mut o, "Network upgrade", up);
+    if let Some((rule, _)) = crate::upgrade::slash_rule_line(snap.slash_rule, tip, snap.avg_block_secs) {
+        line(&mut o, "Slash rule", rule);
+    }
     line(
         &mut o,
         "End of support",
@@ -1445,7 +1451,7 @@ pub fn logs(snap: &Snap, filter: usize, hide_noise: bool) -> String {
                     || lower.contains("error")
             }
             2 => ["miner", "solver", "mined", "block template", "equihash"].iter().any(|k| lower.contains(k)),
-            3 => ["stak", "bond", "bft", "tfc", "tenderlink", "finaliz", "roster"].iter().any(|k| lower.contains(k)),
+            3 => ["stak", "bond", "bft", "tfc", "tenderlink", "finaliz", "roster", "slash", "signing", "signs nothing"].iter().any(|k| lower.contains(k)),
             4 => ["wallet", "tx build", "note", "shield"].iter().any(|k| lower.contains(k)),
             _ => true,
         }

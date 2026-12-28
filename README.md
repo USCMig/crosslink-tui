@@ -11,7 +11,7 @@ endpoint, its `zebrad.toml`, its logs and, on Linux, its systemd unit.
 
 | Panel | What it does |
 |---|---|
-| Basic Status | Node release (for example v22) and a note when a newer one is out, sync state, peers, disk use, chain tip, the FeaturenetUpgrade4 countdown, the height at which this node release stops running, BFT finality summary, mempool, wallet balances |
+| Basic Status | Node release (for example v23) and a note when a newer one is out, sync state, peers, disk use, chain tip, the FeaturenetUpgrade4 countdown, whether the slash rule is in the node's config, the height at which this node release stops running, BFT finality summary, mempool, wallet balances |
 | Peers and Sync | Peers on the network (from v18) with their finalized and tip heights next to yours, how many are at your finalized height, behind or ahead; legacy Zcash peers if that network is on; BFT peers |
 | Mining | Edit the internal miner's payout address, threads, enabled and low-priority settings; shows running solvers and any GPU solver configured in systemd. Mining health: blocks found in the last hour and day, share of blocks and the Sol/s it implies, and, from the node's logs, accepted and rejected submits, blocks orphaned after acceptance, solutions discarded before submit, and GPU solver failures |
 | Staking | Staking window, roster with each finalizer's address (yours marked), stake to a roster finalizer or to this node; list your bonds and unbond, withdraw or retarget them; merge small notes (v19); raw staking-action editor. Enforces power-of-10 bond amounts and offers the nearest valid amounts |
@@ -22,20 +22,52 @@ endpoint, its `zebrad.toml`, its logs and, on Linux, its systemd unit.
 | Logs | Live node logs with filters (warnings, mining, staking/BFT, wallet) |
 | Version Info | Node release and the Zebra version it is based on, protocol version, network upgrade status, end of support, binary, config, unit and drop-in files, finalizer address, which extra RPCs the node has |
 
-The header shows the node's release (for example `Crosslink Node v22`), its status and its BFT
-height (`BFT STALLED` after 5 minutes without a decision). It also shows `UPGRADE NODE TO v22` when
-a fork has left the node behind, `NODE RELEASE NEAR END OF SUPPORT` in the week before the node
-release stops running, and `v22 AVAILABLE` on a node that runs an older tagged release.
+The header shows the node's release (for example `Crosslink Node v23`), its status and its BFT
+height (`BFT STALLED` after 5 minutes without a decision). It also shows `UPGRADE NODE TO v23` when
+a fork has left the node behind, `CHECK SLASH RULE` when the node's config lacks the slash rule or
+holds a different one, `NODE RELEASE NEAR END OF SUPPORT` in the week before the node
+release stops running, and `v23 AVAILABLE` on a node that runs an older tagged release.
 
 Config saves keep comments and layout, write a timestamped `.bak` next to the file first, and refuse
 to overwrite a file that changed on disk. Staking actions and node start/stop/restart ask for
 confirmation, with Cancel selected by default.
 
-## Node v22
+## Node v23
 
-The TUI targets node release v22 (`ShieldedLabs/crosslink_monolith`, tag `v22`). v22 ships a new
-network upgrade, FeaturenetUpgrade5, but does not schedule it, and it still talks to v21 nodes:
-upgrading from v20 or v21 is a binary swap (see below). What is new in v22:
+The TUI targets node release v23 (`ShieldedLabs/crosslink_monolith`, tag `v23`). v23 schedules no
+network upgrade, talks to v22 nodes and keeps v22's database format. Its purpose is to restart
+finality, which stopped on December 24 at block 290,822, without a resync. What is new in v23:
+
+| | What it means | What the TUI does |
+|---|---|---|
+| The slash rule | Finality restarts under a rule each operator adds to `zebrad.toml`; no release up to v23 has it built in. Blocks cite the new TFCs from block 311,040, about December 29 21:30 UTC. A node without the rule stands still at 311,039 | Basic Status and Version Info say whether the config holds the published rule; the header shows `CHECK SLASH RULE` when it is missing or different. The TUI never adds it for you |
+| No resync to take the rule | On its first start with the rule, v23 drops the decisions the rule replaces and rejoins BFT | The Staking & BFT log filter shows those lines |
+| Finalizers sign nothing below BFT height 206,950 | A finalizer with the rule takes those heights from its peers | Nothing |
+| `tenderlink.aside` | On that first start a finalizer's record of what it signed from 206,950 up may move to this file, beside `secret.seed` and `tenderlink.wal` | Nothing; keep the three together |
+| RPC fixes | A request without valid credentials gets an HTTP 401, not a dropped connection; ZEC amounts round to the nearest zatoshi | The status line already names a refused cookie |
+| End of support at height 340,834 | v23 refuses to run past it, about January 7 UTC. Releases now warn one week and halt two weeks after their release height | Basic Status and Version Info show the height and an ETA; the header warns in the last week |
+
+### The slash rule
+
+This is the rule published in the [v23 release notes](https://github.com/ShieldedLabs/crosslink_monolith/releases/tag/v23).
+Take it from there and check it against this copy. A rule that differs by one character is a different
+rule, and nodes holding different rules do not count each other's votes:
+
+```toml
+[[crosslink.slashforks]]
+pow_activation_height = 311040
+bft_certificate_height = 206950
+terminated_finalizers = ["b8c5272fe6d34980ba6e8aa88d65a6cbf3daabaabea80bdd51a5a5d3bce30c9e"]
+```
+
+Adopting it is each operator's choice. If the config already has a `slashforks = []` (or
+`hardforks = []`) line under `[crosslink]`, delete that line first: with both, the node does not
+start. zebrad reads the config when it starts, so restart the node after adding the rule.
+
+The TUI checks the config file, not the running node, and reads it again every few seconds. With
+`--rpc` and no `--config` it does not check, since the local config may not be that node's.
+
+Carried over from v22:
 
 | | What it means | What the TUI does |
 |---|---|---|
@@ -47,7 +79,7 @@ upgrading from v20 or v21 is a binary swap (see below). What is new in v22:
 | Internal miner off by default | A config without `[mining] internal_miner` no longer mines | Mining shows the setting; set it to `true` in Config to keep mining |
 | More log chatter | The transport prints its pacing (`queue clamp`, `congestion event`, `drain probe`) several times a second, and the wallet warns `wallet.voting_power_mismatch` for every roster member on every fetch (the roster carries no per-bond amounts for it to check) | "Hide repeated sync chatter" in Logs hides both |
 | Wallet | Refuses a withdrawal before its staking day and shows the node's reason for a rejected transaction; a waiting send no longer shows as failed at each new block | Nothing; the TUI shows the node's error text |
-| End of support at height 342,376 | v22 refuses to run past it, about January 7 UTC. Releases now warn two weeks and halt three weeks after their release height | Basic Status and Version Info show the height and an ETA; the header warns in the last week |
+| End of support at height 342,376 | v22 refuses to run past it, about January 7 UTC, so upgrade to v23 before then | Basic Status and Version Info show the height and an ETA; the header warns in the last week |
 
 Carried over from v21:
 
@@ -58,7 +90,7 @@ Carried over from v21:
 | Peer bandwidth caps | `[state] network_max_upload_bytes_per_second` and `network_max_download_bytes_per_second`, 0 (no cap) by default. Over a cap, blocks and transactions wait; votes always go | Nothing; edit them in Config |
 | Withdraw waits are shown in the wallet | A bond being unstaked cannot be withdrawn until the chain allows it | Staking already explains the rule, and the Withdraw confirmation repeats it |
 | Payments from others' staking transactions | No longer show the payer's bond as yours | Nothing; My bonds reads `wallet_staking_positions` |
-| End of support at height 287,484 (v21) | A v21 node refuses to run past 287,484, about December 22 UTC, so upgrade to v22 before then | The header warns in the last week |
+| End of support at height 287,484 (v21) | A v21 node refuses to run past 287,484, about December 22 UTC, so upgrade to v23 before then | The header warns in the last week |
 
 Carried over from v20:
 
@@ -68,14 +100,14 @@ Carried over from v20:
 | Keys printed byte-reversed everywhere | The roster RPCs now print finalizer keys and bond txids byte-reversed, like every other RPC and the node's logs. Keys an RPC prints can be passed back as they are | The TUI matches keys in either order, so it works with v19 and v20 nodes |
 | Finalizer addresses in more RPCs | `wallet_staking_positions` and `get_tfl_recency_status` gain a `finalizer_addresses` map from key to `zfinv1...` address | My bonds names each bond's target by address and marks your own finalizer; the BFT Finality vote table names finalizers by address and marks this node with `*` |
 | `wallet_staking_action` answers with an object | `{"txid", "kind", "bond_key"}`, in place of a string that was not valid JSON | The confirmation after a staking action lists the transaction, action and bond key |
-| End of support at height 262,984 (v20) | A v20 node refuses to run past 262,984, about December 15 UTC, so upgrade to v22 before then | The header warns in the last week |
+| End of support at height 262,984 (v20) | A v20 node refuses to run past 262,984, about December 15 UTC, so upgrade to v23 before then | The header warns in the last week |
 
 Carried over from v19:
 
 | | What it means | What the TUI does |
 |---|---|---|
 | Hard fork `FeaturenetUpgrade4` at PoW height 213,000 | Nodes not on v19 are cut off at the fork. From it, a bond can be withdrawn only once the block that unbonded it is final, and still in a later staking period than the unbond. While finality is stalled, withdrawals wait | Basic Status and Version Info show the fork height with an ETA. Staking explains the rule, and the Withdraw confirmation repeats it. The node's `withdrawable` list does not check finality, so a listed bond can still be refused |
-| End of support at height 237,014 (v19) | A v19 node refuses to run past 237,014, so upgrade to v22 before then | The header warns in the last week |
+| End of support at height 237,014 (v19) | A v19 node refuses to run past 237,014, so upgrade to v23 before then | The header warns in the last week |
 | `wallet_merge_notes` | New RPC: merges up to 20 eligible shielded notes into one, for a fee. A bond or send can spend only a fixed number of notes, and the wallet's error says to merge first. The merged note needs 3 confirmations | Staking has a Merge notes button, and offers to merge when a staking action fails for that reason |
 | Lightwallet listen address | `[crosslink] lightwallet_server_listen_addr` and `lightwallet_server_ready_port` are new, optional settings | Nothing; the TUI does not use the lightwallet server |
 
@@ -110,26 +142,35 @@ curl -s -u "$(cat ~/.cache/zebra/.cookie)" -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","method":"getblockcount","params":[],"id":1}' http://127.0.0.1:8232
 ```
 
-### Upgrading the node from v21 or v20
+### Upgrading the node from v22, v21 or v20
 
 1. Stop the node.
-2. Back up its data directory (`[state] cache_dir`) and the folder holding `secret.seed`, if you
-   want to be able to roll back.
-3. Put the v22 binary in place (build tag `v22`, or use the release binary for your platform) and
-   start it. There is nothing to migrate by hand: v22 uses the same data directory, seed location
-   and config. The first start moves the state database to format 32 in place and writes
-   `tenderlink.wal` beside `secret.seed`; both take seconds.
-4. Version Info should show `v22`. Back up `tenderlink.wal` along with `secret.seed` from now on.
+2. Back up its data directory (`[state] cache_dir`) and the folder holding `secret.seed`.
+3. Put the v23 binary in place (build tag `v23`, or use the release binary for your platform).
+4. Add [the slash rule](#the-slash-rule) to `zebrad.toml`, exactly as published, before the first
+   start.
+5. Start the node. No resync is needed. From v20 or v21, the first start also moves the state
+   database to format 32 in place and writes `tenderlink.wal` beside `secret.seed`.
+6. Version Info should show `v23` and the slash rule as `in zebrad.toml`.
 
-Rolling back means restoring the backup from step 2: v21 cannot open the upgraded database. A
-finalizer that votes on v22 and then rolls back to the backup loses the record of those votes, so
-it could sign a height twice; do it only if v22 cannot run at all.
+If the log says the node `cannot follow BFT under the configured rules until it is synced again`,
+stop it, delete `state` and `non_finalized_state` in the data directory, and start v23 again with
+the rule. The release notes list the other startup messages.
+
+If you run a finalizer:
+
+- Do not delete `tenderlink.wal`, also not for a resync. Without it the finalizer can sign old
+  heights a second time.
+- Never put back an older copy of `tenderlink.wal` or `tenderlink.aside`, from a backup or another
+  machine. Backups made before the upgrade are for investigation only.
+- Once v23 has started with the rule, always start it with the rule, unedited, and do not go back
+  to v22. A finalizer started even once without it stops voting at BFT height 206,950 for good.
 
 ### Upgrading the node from v19
 
-Upgrade to v20's layout first, then run v22:
+Upgrade to v20's layout first, then run v23:
 
-1. Build v22 from source (tag `v22`), or use the release binary for your platform. v22 has the
+1. Build v23 from source (tag `v23`), or use the release binary for your platform. v23 has the
    same `migrate-seed` command as v20.
 2. Stop the node. Back up its data directory (`[state] cache_dir`, `~/.cache/zebra` by default) and
    `secret.seed`, which is in the chain folder inside it.
@@ -141,13 +182,14 @@ Upgrade to v20's layout first, then run v22:
    seed_file = "/home/you/.local/share/crosslink/crosslink_featurenet_20261001/secret.seed"
    ```
 
-4. Run `zebrad -c /path/to/zebrad.toml migrate-seed` exactly once, with the v22 binary and the same
+4. Run `zebrad -c /path/to/zebrad.toml migrate-seed` exactly once, with the v23 binary and the same
    config and environment the node uses (no `-c` if you use no config). It renames the chain folder,
    moves the seed and checks the copy before removing the old one; if anything is off it changes
    nothing and says why.
 5. Back up the seed again at its new location.
-6. Put the v22 binary in place and start the node as usual. It resumes from the renamed folder; no
-   resync is needed. Version Info should show `v22`.
+6. Put the v23 binary in place, add [the slash rule](#the-slash-rule) to `zebrad.toml`, and start the
+   node as usual. It resumes from the renamed folder; no
+   resync is needed. Version Info should show `v23`.
 
 Do not go back to v19 after migrating: v19 would not find the seed and would start over with a new
 seed and an empty chain. To roll back, restore the backup from step 2 and remove `seed_file`.
@@ -155,7 +197,7 @@ seed and an empty chain. To roll back, restore the backup from step 2 and remove
 ### Upgrading the node from v18 or v17
 
 First upgrade to v19 the way the v19 release describes (from v17: delete `disable_zaino` from
-`[crosslink]` and set `[state] network_local_port`), or go straight to the v22 binary and follow
+`[crosslink]` and set `[state] network_local_port`), or go straight to the v23 binary and follow
 the v19 steps above, adding those config changes. The chain cache resumes in place either way.
 
 Finality waits until finalizers holding more than two thirds of the stake have upgraded, while PoW
@@ -226,7 +268,7 @@ when you start zebrad yourself, redirect its output, for example `zebrad start >
 
 ## Requirements
 
-- A Crosslink `zebrad` v22 node with RPC enabled (v21, v20 and v19 still work). Every panel runs on the upstream release; six of
+- A Crosslink `zebrad` v23 node with RPC enabled (v22, v21, v20 and v19 still work). Every panel runs on the upstream release; six of
   the RPCs the TUI can use are extras the upstream release does not have (see below).
 - Linux service control: the node runs as a systemd unit (default name `zebra-crosslink`), and the
   user running the TUI can read its journal (for example, as a member of `adm` or
@@ -234,7 +276,7 @@ when you start zebrad yourself, redirect its output, for example `zebrad start >
 
 ## Node RPCs
 
-These RPCs ship with v22: `getinfo`, `getblockchaininfo`, `getblockheader`, `getblockhash`,
+These RPCs ship with v23: `getinfo`, `getblockchaininfo`, `getblockheader`, `getblockhash`,
 `getblock`, `getmininginfo`, `getmempoolinfo`, `getpeerinfo`, `getdeprecationinfo`,
 `get_tfl_roster_with_addresses` (`get_tfl_roster_zats` on older nodes), `get_tfl_final_block_height_and_hash`, `get_tfl_recency_status`,
 `wallet_staking_positions`, `wallet_spendable_funds`, `wallet_staking_action` and `wallet_merge_notes`.
@@ -255,28 +297,28 @@ Version Info lists which of the six the connected node is missing.
 
 ## Adding the extra RPCs to your node
 
-[`node-patches/v22-extra-rpcs.patch`](node-patches/v22-extra-rpcs.patch) adds all six to a v22
-node (`v21-extra-rpcs.patch`, `v20-extra-rpcs.patch`, `v19-extra-rpcs.patch`, `v18-extra-rpcs.patch` and `v17-extra-rpcs.patch` are kept for older nodes). It only reads
+[`node-patches/v23-extra-rpcs.patch`](node-patches/v23-extra-rpcs.patch) adds all six to a v23
+node (`v22-extra-rpcs.patch`, `v21-extra-rpcs.patch`, `v20-extra-rpcs.patch`, `v19-extra-rpcs.patch`, `v18-extra-rpcs.patch` and `v17-extra-rpcs.patch` are kept for older nodes). It only reads
 state the node already keeps and changes no consensus, networking or wallet behaviour. Its quorum
 figures follow the strict quorum from FeaturenetUpgrade2, as consensus does.
 It touches six files: `tenderlink/src/lib.rs`, `wallet/src/lib.rs`, and in `zebra-crosslink/`:
 `zebra-crosslink/src/lib.rs`, `zebra-rpc/src/methods.rs`, `zebra-state/src/crosslink.rs` and
 `zebra-state/src/new_network/bft.rs`.
 
-1. Get the v22 source, or go to your existing checkout:
+1. Get the v23 source, or go to your existing checkout:
 
    ```sh
    git clone https://github.com/ShieldedLabs/crosslink_monolith
    cd crosslink_monolith
-   git checkout v22
+   git checkout v23
    ```
 
 2. Apply the patch from the repository root. The check step changes nothing; it only reports
    whether the patch fits:
 
    ```sh
-   git apply --check /path/to/crosslink-tui/node-patches/v22-extra-rpcs.patch
-   git apply /path/to/crosslink-tui/node-patches/v22-extra-rpcs.patch
+   git apply --check /path/to/crosslink-tui/node-patches/v23-extra-rpcs.patch
+   git apply /path/to/crosslink-tui/node-patches/v23-extra-rpcs.patch
    ```
 
    If your checkout has its own changes in those files and the check fails, try
@@ -338,14 +380,14 @@ A later node release may already include these RPCs, or may need the patch updat
   writes to its log at startup (logfmt events from v22, plain text before). With systemd, the TUI reads the journal forward from the moment the
   node started, which stays fast however busy the journal is.
 - **Node release:** when the build commit is an upstream release tag, the TUI names the release
-  (`v22 (commit 0293681)`); a build with local patches on top of a tag still reports the tag's
+  (`v23 (commit d3e79b7)`); a build with local patches on top of a tag still reports the tag's
   commit. Without the log (a remote node), the release is inferred from the protocol version and the
-  upgrades the node schedules (`v19 or later`). v20 and v21 have the same protocol version as v19, so only
-  the commit tells them apart, and the `v22 AVAILABLE` note needs it. `zebrad build` (`v6.2.3`) is the Zebra version
+  upgrades the node schedules (`v19 or later`). v20 and v21 have the same protocol version as v19, and v23 the same as v22, so only
+  the commit tells them apart, and the `v23 AVAILABLE` note needs it. `zebrad build` (`v6.2.3`) is the Zebra version
   Crosslink is based on, not the Crosslink release.
 - **Network peers:** on v18 to v21, Peers and Sync reads the status line the node logs every few
   seconds, which also carries each peer's heights. Like the startup facts, it needs the TUI on the
-  node's machine or `--log-file`. v22 no longer logs that line, so a v22 node's peers come from
+  node's machine or `--log-file`. v22 and v23 no longer log that line, so their peers come from
   `getpeerinfo` (addresses and state, no heights), as do a remote v21 node's; v18 to v20 have no RPC
   for their peers, so a remote node on those shows none. Peers are compared by height only: a peer at
   your finalized height has not been checked to hold the same block, but with finality working
@@ -356,7 +398,7 @@ A later node release may already include these RPCs, or may need the patch updat
 
 ## Releases
 
-Pushing a tag such as `v0.5.5` runs `.github/workflows/release.yml`, which builds Linux (x86_64,
+Pushing a tag such as `v0.5.6` runs `.github/workflows/release.yml`, which builds Linux (x86_64,
 aarch64), macOS (Apple Silicon, Intel) and Windows (x86_64) binaries and attaches them to a GitHub
 release for that tag.
 

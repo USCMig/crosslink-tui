@@ -102,6 +102,8 @@ fn main() {
         }
     }
 
+    // With `--rpc` alone the TUI may be watching a node elsewhere, whose config is not the local one.
+    let config_is_nodes = rpc_arg.is_none() || config_arg.is_some();
     let props = node::service_props(&service);
     let argv = node::exec_argv(&props);
     let log_source = match log_file {
@@ -130,6 +132,7 @@ fn main() {
         None if cfg.get_bool(&["rpc", "enable_cookie_auth"]) == Some(false) => None,
         None => Some(rpc::default_cookie_path(cfg.get_str(&["rpc", "cookie_dir"]))),
     };
+    let node_config = config_is_nodes.then(|| cfg.path.clone());
     let cache_dir = cfg.get_str(&["state", "cache_dir"]);
     let miner_address = miner_address_arg.or_else(|| cfg.get_str(&["mining", "miner_address"])).filter(|a| !a.is_empty());
 
@@ -165,6 +168,7 @@ fn main() {
             cache_dir: cache_dir.clone(),
             snap: snap.clone(),
             want_logs: want_logs.clone(),
+            node_config: node_config.clone(),
             miner_address: miner_address.clone(),
         };
         let sink = siv.cb_sink().clone();

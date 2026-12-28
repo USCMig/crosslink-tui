@@ -276,6 +276,8 @@ pub fn refresh(s: &mut Cursive) {
     if snap.rpc_error.is_none() && crate::upgrade::status_line(&snap.info, &snap.chain, tip, None).1 {
         let to = crate::upgrade::needed_release(&snap.info, &snap.chain).unwrap_or("the latest release");
         header.append_styled(format!("    UPGRADE NODE TO {to}"), ColorStyle::title_secondary());
+    } else if snap.rpc_error.is_none() && crate::upgrade::slash_rule_line(snap.slash_rule, tip, None).is_some_and(|(_, warn)| warn) {
+        header.append_styled("    CHECK SLASH RULE", ColorStyle::title_secondary());
     } else if snap.rpc_error.is_none() && crate::upgrade::end_of_support(&snap.deprecation, tip, None).is_some_and(|(_, warn)| warn) {
         header.append_styled("    NODE RELEASE NEAR END OF SUPPORT", ColorStyle::title_secondary());
     } else if snap.rpc_error.is_none() && crate::upgrade::newer_release(snap.node_commit.as_deref(), &snap.info, &snap.chain).is_some() {
