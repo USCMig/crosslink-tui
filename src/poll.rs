@@ -73,6 +73,8 @@ pub struct Snap {
     pub solvers: Option<String>,
     /// The git commit the node was built from, from its startup log.
     pub node_commit: Option<String>,
+    /// Whether the node's `zebrad.toml` holds the featurenet slash rule; `None` when not checked.
+    pub slash_rule: Option<crate::upgrade::RuleInConfig>,
     pub positions: Value,
     /// RPCs this node build answered with "Method not found".
     pub missing_rpcs: BTreeSet<String>,
@@ -94,6 +96,8 @@ pub struct Poller {
     pub cache_dir: Option<String>,
     pub snap: Arc<Mutex<Snap>>,
     pub want_logs: Arc<AtomicBool>,
+    /// The config of the node behind `rpc`, or `None` when the local one may belong to another node.
+    pub node_config: Option<std::path::PathBuf>,
     /// Address whose coinbase payouts count as this miner's blocks.
     pub miner_address: Option<String>,
 }
@@ -124,6 +128,12 @@ impl Poller {
             let mut s = self.snap.lock().unwrap().clone();
             s.service = node::service_props(&self.service);
             s.managed = node::is_managed(&s.service);
+            // Read from disk each pass, so an edit made outside the TUI shows up.
+            s.slash_rule = self
+                .node_config
+                .as_ref()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|t| crate::upgrade::rule_in_config(&t));
 
             if last_disk.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
                 if let Some(dir) = &self.cache_dir {
